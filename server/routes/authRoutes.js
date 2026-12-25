@@ -9,12 +9,13 @@ import {
 } from '../controllers/authController.js';
 
 import authMiddleware from '../middleware/authMiddleware.js';
+import { loginLimiter, registerLimiter } from '../middleware/authRateLimit.js';
 
 const router = express.Router();
 
 // Authentication
-router.post('/register', registerUser);
-router.post('/login', loginUser);
+router.post('/register', registerLimiter, registerUser);
+router.post('/login', loginLimiter, loginUser);
 
 // Profile Management
 router.get('/profile', authMiddleware, getProfile);

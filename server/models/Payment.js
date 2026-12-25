@@ -50,6 +50,17 @@ const paymentSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// One transaction reference per business. Cash payments omit this field.
+paymentSchema.index(
+  { user: 1, transactionId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      transactionId: { $gt: '' }
+    }
+  }
+);
+
 const Payment = mongoose.model('Payment', paymentSchema);
 
 export default Payment;

@@ -18,6 +18,9 @@ dotenv.config();
 
 const app = express();
 
+// Render sits behind a proxy. This lets rate limits use the visitor IP.
+app.set('trust proxy', 1);
+
 // Middleware
 const allowedOrigins = [
     'http://localhost:5173',

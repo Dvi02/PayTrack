@@ -1,5 +1,10 @@
 import Invoice from '../models/Invoice.js';
 import Customer from '../models/Customer.js';
+import Payment from '../models/Payment.js';
+import Reminder from '../models/Reminder.js';
+import { buildInvoiceAmounts, toPaise } from '../utils/money.js';
+import { remainingBalance, resolveInvoiceStatus } from '../utils/invoiceStatus.js';
+import { runWithTransaction, withSession } from '../utils/transaction.js';
 
 export const createInvoice = async (req, res) => {
   try {
@@ -32,22 +37,28 @@ export const createInvoice = async (req, res) => {
       });
     }
 
-    // Calculate item amounts
-    const calculatedItems = items.map((item) => ({
-      description: item.description,
-      quantity: Number(item.quantity),
-      price: Number(item.price),
-      amount: Number(item.quantity) * Number(item.price)
-    }));
+    if (!dueDate || Number.isNaN(Date.parse(dueDate))) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a valid due date'
+      });
+    }
 
-    // Calculate invoice totals
-    const subtotal = calculatedItems.reduce(
-      (total, item) => total + item.amount,
-      0
-    );
+    const amounts = buildInvoiceAmounts(items, tax);
 
-    const totalTax = Number(tax);
-    const totalAmount = subtotal + totalTax;
+    if (amounts.error) {
+      return res.status(400).json({
+        success: false,
+        message: amounts.error
+      });
+    }
+
+    const status = resolveInvoiceStatus({
+      balanceDue: amounts.totalAmount,
+      amountPaid: 0,
+      dueDate,
+      currentStatus: 'Unpaid'
+    });
 
     // Create invoice
     const invoice = await Invoice.create({
@@ -55,13 +66,13 @@ export const createInvoice = async (req, res) => {
       customer,
       invoiceNumber: `INV-${Date.now()}`,
       dueDate,
-      items: calculatedItems,
-      subtotal,
-      tax: totalTax,
-      totalAmount,
+      items: amounts.items,
+      subtotal: amounts.subtotal,
+      tax: amounts.tax,
+      totalAmount: amounts.totalAmount,
       amountPaid: 0,
-      balanceDue: totalAmount,
-      status: 'Unpaid',
+      balanceDue: amounts.totalAmount,
+      status,
       notes
     });
 
@@ -174,57 +185,12 @@ export const updateInvoice = async (req, res) => {
         invoice.dueDate = dueDate;
       }
   
-      // Update invoice items and recalculate totals
       if (items !== undefined) {
-        if (!Array.isArray(items) || items.length === 0) {
-          return res.status(400).json({
-            success: false,
-            message: 'Invoice must contain at least one item'
-          });
-        }
-  
-        const calculatedItems = [];
-  
-        for (const item of items) {
-          const quantity = Number(item.quantity);
-          const price = Number(item.price);
-  
-          if (
-            !item.description?.trim() ||
-            !Number.isFinite(quantity) ||
-            !Number.isFinite(price) ||
-            quantity <= 0 ||
-            price < 0
-          ) {
-            return res.status(400).json({
-              success: false,
-              message: 'Please provide valid invoice item details'
-            });
-          }
-  
-          calculatedItems.push({
-            description: item.description.trim(),
-            quantity,
-            price,
-            amount: quantity * price
-          });
-        }
-  
-        invoice.items = calculatedItems;
+        invoice.items = items;
       }
-  
-      // Update tax
+
       if (tax !== undefined) {
-        const totalTax = Number(tax);
-  
-        if (!Number.isFinite(totalTax) || totalTax < 0) {
-          return res.status(400).json({
-            success: false,
-            message: 'Tax must be a valid non-negative amount'
-          });
-        }
-  
-        invoice.tax = totalTax;
+        invoice.tax = tax;
       }
   
       // Update notes
@@ -232,43 +198,45 @@ export const updateInvoice = async (req, res) => {
         invoice.notes = notes;
       }
   
-      // Recalculate invoice totals
-      const subtotal = invoice.items.reduce(
-        (total, item) => total + item.amount,
-        0
+      const amounts = buildInvoiceAmounts(
+        invoice.items.map((item) => ({
+          description: item.description,
+          quantity: item.quantity,
+          price: item.price
+        })),
+        invoice.tax
       );
-  
-      const totalAmount = subtotal + invoice.tax;
-      const balanceDue = totalAmount - invoice.amountPaid;
-  
-      // Prevent invoice total from becoming less than amount paid
-      if (balanceDue < 0) {
+
+      if (amounts.error) {
+        return res.status(400).json({
+          success: false,
+          message: amounts.error
+        });
+      }
+
+      const balanceDue = remainingBalance(
+        amounts.totalAmount,
+        invoice.amountPaid
+      );
+
+      if (toPaise(balanceDue) < 0) {
         return res.status(400).json({
           success: false,
           message: 'Invoice total cannot be less than the amount already paid'
         });
       }
-  
-      invoice.subtotal = subtotal;
-      invoice.totalAmount = totalAmount;
+
+      invoice.items = amounts.items;
+      invoice.subtotal = amounts.subtotal;
+      invoice.tax = amounts.tax;
+      invoice.totalAmount = amounts.totalAmount;
       invoice.balanceDue = balanceDue;
-  
-// Automatically calculate invoice status
-const today = new Date();
-today.setHours(0, 0, 0, 0);
-
-const dueDateValue = new Date(invoice.dueDate);
-dueDateValue.setHours(0, 0, 0, 0);
-
-if (balanceDue === 0) {
-  invoice.status = 'Paid';
-} else if (dueDateValue < today) {
-  invoice.status = 'Overdue';
-} else if (invoice.amountPaid > 0) {
-  invoice.status = 'Partially Paid';
-} else {
-  invoice.status = 'Unpaid';
-}
+      invoice.status = resolveInvoiceStatus({
+        balanceDue,
+        amountPaid: invoice.amountPaid,
+        dueDate: invoice.dueDate,
+        currentStatus: invoice.status
+      });
   
       await invoice.save();
   
@@ -290,18 +258,57 @@ if (balanceDue === 0) {
 
 export const deleteInvoice = async (req, res) => {
     try {
-      const invoice = await Invoice.findOneAndDelete({
-        _id: req.params.id,
-        user: req.user.id
+      const outcome = await runWithTransaction(async (session) => {
+        const invoice = await withSession(
+          Invoice.findOne({
+            _id: req.params.id,
+            user: req.user.id
+          }),
+          session
+        );
+
+        if (!invoice) {
+          return {
+            status: 404,
+            message: 'Invoice not found'
+          };
+        }
+
+        const paymentCount = await withSession(
+          Payment.countDocuments({
+            invoice: invoice._id,
+            user: req.user.id
+          }),
+          session
+        );
+
+        if (paymentCount > 0) {
+          return {
+            status: 400,
+            message: 'This invoice has recorded payments and cannot be deleted.'
+          };
+        }
+
+        await withSession(
+          Reminder.deleteMany({
+            invoice: invoice._id,
+            user: req.user.id
+          }),
+          session
+        );
+
+        await invoice.deleteOne(session ? { session } : undefined);
+
+        return { status: 200 };
       });
-  
-      if (!invoice) {
-        return res.status(404).json({
+
+      if (outcome.status !== 200) {
+        return res.status(outcome.status).json({
           success: false,
-          message: 'Invoice not found'
+          message: outcome.message
         });
       }
-  
+
       res.status(200).json({
         success: true,
         message: 'Invoice deleted successfully'

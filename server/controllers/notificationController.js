@@ -1,5 +1,6 @@
 import User from '../models/User.js';
 import admin from '../config/firebaseAdmin.js';
+import { isInvalidFcmTokenError, removeFcmToken } from '../utils/fcmTokens.js';
 
 // Save Firebase notification token
 export const saveFCMToken = async (req, res) => {
@@ -26,9 +27,11 @@ export const saveFCMToken = async (req, res) => {
         });
 
     } catch (error) {
+        console.error('Save FCM Token Error:', error.code || 'save-failed');
+
         res.status(500).json({
             success: false,
-            message: error.message
+            message: 'Unable to save notification token'
         });
     }
 };
@@ -64,7 +67,12 @@ export const sendTestNotification = async (req, res) => {
                     return { token, success: true };
 
                 } catch (error) {
-                    console.error('FCM Error:', error.message);
+                    console.error('FCM Error:', error.code || 'send-failed');
+
+                    if (isInvalidFcmTokenError(error)) {
+                        await removeFcmToken(user._id, token);
+                    }
+
                     return { token, success: false };
                 }
             })
@@ -83,9 +91,11 @@ export const sendTestNotification = async (req, res) => {
         });
 
     } catch (error) {
+        console.error('Test Notification Error:', error.code || 'send-failed');
+
         res.status(500).json({
             success: false,
-            message: error.message
+            message: 'Unable to send notification'
         });
     }
 };

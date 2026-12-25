@@ -3,6 +3,8 @@ import cron from 'node-cron';
 import Invoice from '../models/Invoice.js';
 import User from '../models/User.js';
 import admin from '../config/firebaseAdmin.js';
+import { getISTDateRange } from '../utils/invoiceStatus.js';
+import { isInvalidFcmTokenError, removeFcmToken } from '../utils/fcmTokens.js';
 
 // Send notification to shop owner's registered devices
 const sendInvoiceNotification = async (invoice, type) => {
@@ -15,16 +17,13 @@ const sendInvoiceNotification = async (invoice, type) => {
 
         const customerName = invoice.customer?.name || 'Customer';
 
-        let title;
-        let body;
+        const title = type === 'due'
+            ? 'Invoice Due Tomorrow'
+            : 'Invoice Overdue!';
 
-        if (type === 'due') {
-            title = 'Invoice Due Tomorrow';
-            body = `Invoice ${invoice.invoiceNumber} for ${customerName} is due tomorrow. Outstanding: ₹${invoice.balanceDue}.`;
-        } else {
-            title = 'Invoice Overdue!';
-            body = `Invoice ${invoice.invoiceNumber} for ${customerName} is overdue. Outstanding: ₹${invoice.balanceDue}.`;
-        }
+        const body = type === 'due'
+            ? `Invoice ${invoice.invoiceNumber} for ${customerName} is due tomorrow. Outstanding: ₹${invoice.balanceDue}.`
+            : `Invoice ${invoice.invoiceNumber} for ${customerName} is overdue. Outstanding: ₹${invoice.balanceDue}.`;
 
         const results = await Promise.all(
             user.fcmTokens.map(async (token) => {
@@ -44,7 +43,16 @@ const sendInvoiceNotification = async (invoice, type) => {
 
                     return true;
                 } catch (error) {
-                    console.error('FCM notification failed:', error.message);
+                    console.error('FCM notification failed:', error.code || 'send-failed');
+
+                    if (isInvalidFcmTokenError(error)) {
+                        try {
+                            await removeFcmToken(user._id, token);
+                        } catch (cleanupError) {
+                            console.error('FCM token cleanup failed');
+                        }
+                    }
+
                     return false;
                 }
             })
@@ -63,19 +71,38 @@ const checkInvoiceNotifications = async () => {
     try {
         console.log('Checking invoice notifications...');
 
-        // Use UTC calendar dates because invoice dates are stored as dates.
-        const today = new Date();
-        const todayStart = new Date(Date.UTC(
-            today.getUTCFullYear(),
-            today.getUTCMonth(),
-            today.getUTCDate()
-        ));
+        const {
+            todayStart,
+            tomorrowStart,
+            dayAfterTomorrow
+        } = getISTDateRange();
 
-        const tomorrowStart = new Date(todayStart);
-        tomorrowStart.setUTCDate(tomorrowStart.getUTCDate() + 1);
+        // Find overdue invoices
+        const overdueInvoices = await Invoice.find({
+            dueDate: { $lt: todayStart },
+            balanceDue: { $gt: 0 },
+            status: { $nin: ['Cancelled', 'Overdue'] }
+        }).populate('customer', 'name');
 
-        const dayAfterTomorrow = new Date(tomorrowStart);
-        dayAfterTomorrow.setUTCDate(dayAfterTomorrow.getUTCDate() + 1);
+        // Update overdue status independently of notifications
+        for (const invoice of overdueInvoices) {
+            invoice.status = 'Overdue';
+            await invoice.save();
+
+            console.log(`Invoice marked overdue: ${invoice.invoiceNumber}`);
+
+            // Send notification separately
+            if (!invoice.overdueReminderSentAt) {
+                const sent = await sendInvoiceNotification(invoice, 'overdue');
+
+                if (sent) {
+                    invoice.overdueReminderSentAt = new Date();
+                    await invoice.save();
+
+                    console.log(`Overdue notification sent: ${invoice.invoiceNumber}`);
+                }
+            }
+        }
 
         // Find invoices due tomorrow
         const dueInvoices = await Invoice.find({
@@ -84,7 +111,7 @@ const checkInvoiceNotifications = async () => {
                 $lt: dayAfterTomorrow
             },
             balanceDue: { $gt: 0 },
-            status: { $ne: 'Cancelled' },
+            status: { $nin: ['Cancelled', 'Overdue'] },
             dueReminderSentAt: null
         }).populate('customer', 'name');
 
@@ -99,27 +126,6 @@ const checkInvoiceNotifications = async () => {
             }
         }
 
-        // Find overdue invoices
-        const overdueInvoices = await Invoice.find({
-            dueDate: { $lt: todayStart },
-            balanceDue: { $gt: 0 },
-            status: { $ne: 'Cancelled' },
-            overdueReminderSentAt: null
-        }).populate('customer', 'name');
-
-        for (const invoice of overdueInvoices) {
-            const sent = await sendInvoiceNotification(invoice, 'overdue');
-
-            if (sent) {
-                invoice.status = 'Overdue';
-                invoice.overdueReminderSentAt = new Date();
-
-                await invoice.save();
-
-                console.log(`Overdue notification sent: ${invoice.invoiceNumber}`);
-            }
-        }
-
         console.log('Invoice notification check completed.');
 
     } catch (error) {
@@ -129,6 +135,7 @@ const checkInvoiceNotifications = async () => {
 
 // Run every day at 9:00 AM Indian Standard Time
 const startInvoiceNotificationScheduler = () => {
+
     // Run once immediately when the server starts
     checkInvoiceNotifications();
 
@@ -141,4 +148,5 @@ const startInvoiceNotificationScheduler = () => {
 
     console.log('Invoice notification scheduler started.');
 };
+
 export default startInvoiceNotificationScheduler;

@@ -1,4 +1,7 @@
 import Customer from '../models/Customer.js';
+import Invoice from '../models/Invoice.js';
+import Payment from '../models/Payment.js';
+import { pickCustomerUpdates } from '../utils/customerUpdates.js';
 
 export const createCustomer = async (req, res) => {
   try {
@@ -72,12 +75,48 @@ export const getCustomers = async (req, res) => {
 
 export const updateCustomer = async (req, res) => {
     try {
+      const updates = pickCustomerUpdates(req.body);
+
+      if (Object.keys(updates).length === 0) {
+        const customer = await Customer.findOne({
+          _id: req.params.id,
+          user: req.user.id
+        });
+
+        if (!customer) {
+          return res.status(404).json({
+            success: false,
+            message: 'Customer not found'
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          message: 'Customer updated successfully',
+          customer
+        });
+      }
+
+      if (updates.name !== undefined && !String(updates.name).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Customer name is required'
+        });
+      }
+
+      if (updates.phone !== undefined && !String(updates.phone).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Customer phone is required'
+        });
+      }
+
       const customer = await Customer.findOneAndUpdate(
         {
           _id: req.params.id,
           user: req.user.id
         },
-        req.body,
+        updates,
         {
           new: true,
           runValidators: true
@@ -109,17 +148,37 @@ export const updateCustomer = async (req, res) => {
 
 export const deleteCustomer = async (req, res) => {
     try {
-      const customer = await Customer.findOneAndDelete({
+      const customer = await Customer.findOne({
         _id: req.params.id,
         user: req.user.id
       });
-  
+
       if (!customer) {
         return res.status(404).json({
           success: false,
           message: 'Customer not found'
         });
       }
+
+      const [invoiceCount, paymentCount] = await Promise.all([
+        Invoice.countDocuments({
+          customer: customer._id,
+          user: req.user.id
+        }),
+        Payment.countDocuments({
+          customer: customer._id,
+          user: req.user.id
+        })
+      ]);
+
+      if (invoiceCount > 0 || paymentCount > 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'This customer has invoices or payments and cannot be deleted. Remove those records first.'
+        });
+      }
+
+      await customer.deleteOne();
   
       res.status(200).json({
         success: true,

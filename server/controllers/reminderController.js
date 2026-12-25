@@ -122,9 +122,16 @@ export const createReminder = async (req, res) => {
       reminder.status = 'Failed';
       await reminder.save();
 
+      const safeClientMessages = new Set([
+        'Customer phone number is missing',
+        'Customer phone number is invalid'
+      ]);
+
       return res.status(502).json({
         success: false,
-        message: sendError.message || 'Failed to send WhatsApp reminder',
+        message: safeClientMessages.has(sendError.message)
+          ? sendError.message
+          : 'Failed to send WhatsApp reminder. Please try again later.',
         reminder
       });
     }
